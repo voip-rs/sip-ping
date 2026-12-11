@@ -108,8 +108,7 @@ impl Source {
 struct Target {
     /// Resolvable `host:port`, port defaulted from the transport.
     addr: String,
-    /// Host exactly as given, used in the SIP URIs.
-    host: String,
+    host: HostPort,
     family: Family,
     source: Source,
     timeout: Duration,
@@ -194,20 +193,113 @@ fn random_alnum(len: usize) -> String {
         .collect()
 }
 
-fn ensure_port(host: &str, default_port: u16) -> String {
-    if host.starts_with('[') {
-        if host.contains("]:") {
-            return host.to_string();
+/// The HOST argument split once. A SIP URI only takes an IPv6 address in
+/// brackets, so the text as typed must not reach the request.
+#[derive(Debug, PartialEq, Eq)]
+struct HostPort {
+    host: Host,
+    port: Option<u16>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Host {
+    Ip(IpAddr),
+    Name(String),
+}
+
+impl std::str::FromStr for HostPort {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        if let Ok(ip) = s.parse::<IpAddr>() {
+            return Ok(Self {
+                host: Host::Ip(ip),
+                port: None,
+            });
         }
-        return format!("{host}:{default_port}");
+        if let Some(rest) = s.strip_prefix('[') {
+            let (inner, after) = rest
+                .split_once(']')
+                .ok_or_else(|| anyhow!("unclosed '[' in {s:?}"))?;
+            let ip: Ipv6Addr = inner
+                .parse()
+                .with_context(|| format!("invalid IPv6 address {inner:?}"))?;
+            let port = match after {
+                "" => None,
+                _ => {
+                    let port = after
+                        .strip_prefix(':')
+                        .ok_or_else(|| anyhow!("expected ':port' after ']' in {s:?}"))?;
+                    Some(parse_port(port)?)
+                }
+            };
+            return Ok(Self {
+                host: Host::Ip(IpAddr::V6(ip)),
+                port,
+            });
+        }
+        let (host, port) = match s.rsplit_once(':') {
+            Some((host, port)) => (host, Some(parse_port(port)?)),
+            None => (s, None),
+        };
+        if host.is_empty() {
+            bail!("no host in {s:?}");
+        }
+        if host.contains(':') {
+            bail!("{s:?} is not an IPv6 address; write one with a port as [addr]:port");
+        }
+        let host = match host.parse::<Ipv4Addr>() {
+            Ok(ip) => Host::Ip(IpAddr::V4(ip)),
+            Err(_) => Host::Name(host.to_owned()),
+        };
+        Ok(Self { host, port })
     }
-    if host.contains("::") {
-        return format!("[{host}]:{default_port}");
+}
+
+fn parse_port(port: &str) -> Result<u16> {
+    port.parse()
+        .with_context(|| format!("invalid port {port:?}"))
+}
+
+impl HostPort {
+    /// Always carries a port, for resolving and connecting.
+    fn connect_addr(&self, default_port: u16) -> String {
+        format!(
+            "{}:{}",
+            self.host,
+            self.port
+                .unwrap_or(default_port)
+        )
     }
-    if host.contains(':') {
-        return host.to_string();
+
+    /// The host without brackets or port, as TLS names it.
+    fn server_name(&self) -> String {
+        match &self.host {
+            Host::Ip(ip) => ip.to_string(),
+            Host::Name(name) => name.clone(),
+        }
     }
-    format!("{host}:{default_port}")
+}
+
+/// RFC 3261 hostport: IPv6 bracketed, port only when one was given.
+impl fmt::Display for HostPort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.host)?;
+        if let Some(port) = self.port {
+            write!(f, ":{port}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ip(IpAddr::V6(ip)) => write!(f, "[{ip}]"),
+            Self::Ip(IpAddr::V4(ip)) => write!(f, "{ip}"),
+            Self::Name(name) => f.write_str(name),
+        }
+    }
 }
 
 /// A bound source address pins the family; `-4`/`-6` may only agree with it.
@@ -300,7 +392,7 @@ fn connect_tcp(target: &Target) -> Result<TcpStream> {
     Ok(stream)
 }
 
-fn build_sip_options(protocol: Protocol, local_addr: &str, host: &str) -> String {
+fn build_sip_options(protocol: Protocol, local_addr: &str, host: &HostPort) -> String {
     let call_id = random_alnum(20);
     let branch = random_alnum(12);
     let tag = random_alnum(8);
@@ -432,19 +524,11 @@ fn ping_tls(target: &Target) -> Result<(String, Duration)> {
     let config = tls_config(target.skip_verify)?;
     let mut tcp = connect_tcp(target)?;
 
-    let host = &target.host;
-    let sni_host = if host.starts_with('[') {
-        host.split(']')
-            .next()
-            .unwrap_or(host)
-            .trim_start_matches('[')
-    } else {
-        host.split(':')
-            .next()
-            .unwrap_or(host)
-    };
-    let server_name = ServerName::try_from(sni_host.to_owned())
-        .with_context(|| format!("invalid TLS server name {sni_host:?}"))?;
+    let name = target
+        .host
+        .server_name();
+    let server_name = ServerName::try_from(name.clone())
+        .with_context(|| format!("invalid TLS server name {name:?}"))?;
     let mut conn = ClientConnection::new(config, server_name).context("starting TLS")?;
     while conn.is_handshaking() {
         conn.complete_io(&mut tcp)
@@ -611,15 +695,15 @@ fn ping_ws(target: &Target) -> Result<(String, Duration)> {
 }
 
 fn run(args: &Args) -> Result<(String, Duration)> {
+    let host: HostPort = args
+        .host
+        .parse()?;
     let target = Target {
-        addr: ensure_port(
-            &args.host,
+        addr: host.connect_addr(
             args.protocol
                 .default_port(),
         ),
-        host: args
-            .host
-            .clone(),
+        host,
         family: address_family(args.ipv4, args.ipv6, args.source)?,
         source: Source {
             ip: args.source,
@@ -659,6 +743,122 @@ fn main() {
         Err(e) => {
             eprintln!("{}: {e:#}", args.host);
             process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sip_uri::{SipUri, UriParse};
+
+    const HOSTS: &[(&str, &str, &str, &str)] = &[
+        // input, URI hostport, connect address, TLS name
+        (
+            "2001:db8::68",
+            "[2001:db8::68]",
+            "[2001:db8::68]:5060",
+            "2001:db8::68",
+        ),
+        (
+            "2001:db8:0:1:2:3:4:5",
+            "[2001:db8:0:1:2:3:4:5]",
+            "[2001:db8:0:1:2:3:4:5]:5060",
+            "2001:db8:0:1:2:3:4:5",
+        ),
+        (
+            "[2001:db8::68]",
+            "[2001:db8::68]",
+            "[2001:db8::68]:5060",
+            "2001:db8::68",
+        ),
+        (
+            "[2001:db8::68]:5080",
+            "[2001:db8::68]:5080",
+            "[2001:db8::68]:5080",
+            "2001:db8::68",
+        ),
+        ("192.0.2.68", "192.0.2.68", "192.0.2.68:5060", "192.0.2.68"),
+        (
+            "192.0.2.68:5080",
+            "192.0.2.68:5080",
+            "192.0.2.68:5080",
+            "192.0.2.68",
+        ),
+        (
+            "sip.example.com",
+            "sip.example.com",
+            "sip.example.com:5060",
+            "sip.example.com",
+        ),
+        (
+            "sip.example.com:5080",
+            "sip.example.com:5080",
+            "sip.example.com:5080",
+            "sip.example.com",
+        ),
+    ];
+
+    #[test]
+    fn host_forms() {
+        for &(input, uri, connect, name) in HOSTS {
+            let host: HostPort = input
+                .parse()
+                .unwrap();
+            assert_eq!(host.to_string(), uri, "{input}");
+            assert_eq!(host.connect_addr(5060), connect, "{input}");
+            assert_eq!(host.server_name(), name, "{input}");
+        }
+    }
+
+    #[test]
+    fn host_rejects() {
+        for input in [
+            "[2001:db8::68",
+            "[2001:db8::68]5080",
+            "[192.0.2.68]",
+            "host:sip",
+            ":5060",
+            "1:2:3:5060",
+            "",
+        ] {
+            assert!(
+                input
+                    .parse::<HostPort>()
+                    .is_err(),
+                "{input:?} accepted"
+            );
+        }
+    }
+
+    fn between<'a>(s: &'a str, start: &str, end: &str) -> &'a str {
+        let from = s
+            .find(start)
+            .unwrap()
+            + start.len();
+        let to = from
+            + s[from..]
+                .find(end)
+                .unwrap();
+        &s[from..to]
+    }
+
+    #[test]
+    fn request_uris_are_rfc3261() {
+        for protocol in [Protocol::Udp, Protocol::Tcp, Protocol::Tls] {
+            for &(input, ..) in HOSTS {
+                let host: HostPort = input
+                    .parse()
+                    .unwrap();
+                let request = build_sip_options(protocol, "[2001:db8::65]:5060", &host);
+                let request_uri = between(&request, "OPTIONS ", " SIP/2.0\r\n");
+                let to_uri = between(&request, "\r\nTo: <", ">\r\n");
+                for uri in [request_uri, to_uri] {
+                    if let Err(e) = SipUri::parse_strict(uri) {
+                        panic!("{input} over {protocol}: {uri:?}: {e}");
+                    }
+                }
+            }
         }
     }
 }
