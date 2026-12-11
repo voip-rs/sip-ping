@@ -171,9 +171,16 @@ fn init_tracing(verbose: u8) {
         2 => "debug",
         _ => "trace",
     };
+    // The verifier logs each rejection at error level, and the same error
+    // reaches the user through the TLS handshake's error chain.
+    let directives = if verbose < 2 {
+        format!("{level},rustls_platform_verifier=off")
+    } else {
+        level.to_owned()
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level)),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(directives)),
         )
         .with_target(false)
         .without_time()
