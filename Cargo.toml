@@ -24,7 +24,8 @@ strip = true
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 fastrand = "2"
-native-tls = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-platform-verifier = "0.6"
 socket2 = "0.6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

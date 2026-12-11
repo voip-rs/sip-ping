@@ -4,10 +4,15 @@ use std::fmt;
 use std::io::{ErrorKind, Read, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::process;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
 use socket2::{Domain, Socket, Type};
 use tracing::{debug, info};
 
@@ -417,11 +422,8 @@ fn ping_tcp(target: &Target) -> Result<(String, Duration)> {
 }
 
 fn ping_tls(target: &Target) -> Result<(String, Duration)> {
-    let tcp = connect_tcp(target)?;
-    let connector = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(target.skip_verify)
-        .build()
-        .context("building TLS connector")?;
+    let config = tls_config(target.skip_verify)?;
+    let mut tcp = connect_tcp(target)?;
 
     let host = &target.host;
     let sni_host = if host.starts_with('[') {
@@ -434,9 +436,15 @@ fn ping_tls(target: &Target) -> Result<(String, Duration)> {
             .next()
             .unwrap_or(host)
     };
-    let mut stream = connector
-        .connect(sni_host, tcp)
-        .context("TLS handshake")?;
+    let server_name = ServerName::try_from(sni_host.to_owned())
+        .with_context(|| format!("invalid TLS server name {sni_host:?}"))?;
+    let mut conn = ClientConnection::new(config, server_name).context("starting TLS")?;
+    while conn.is_handshaking() {
+        conn.complete_io(&mut tcp)
+            .map_err(|e| read_error(e, target.timeout))
+            .context("TLS handshake")?;
+    }
+    let mut stream = StreamOwned::new(conn, tcp);
 
     let local = stream
         .get_ref()
@@ -454,6 +462,84 @@ fn ping_tls(target: &Target) -> Result<(String, Duration)> {
 
     debug!("SIP response:\n{response}");
     Ok((response, elapsed))
+}
+
+fn tls_config(skip_verify: bool) -> Result<Arc<ClientConfig>> {
+    // ring cross-builds for static musl without a libc C toolchain; aws-lc-rs,
+    // the post-quantum provider, does not.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .context("TLS protocol versions")?;
+    let builder = if skip_verify {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
+    } else {
+        let verifier = rustls_platform_verifier::Verifier::new(provider)
+            .context("loading the system trust store")?;
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+    };
+    Ok(Arc::new(builder.with_no_client_auth()))
+}
+
+/// `--skip-verify`: any chain and name pass, the handshake signature is
+/// still checked so the peer must hold the key of the certificate it sent.
+#[derive(Debug)]
+struct AcceptAnyCert(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self
+                .0
+                .signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self
+                .0
+                .signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 /// A read timeout surfaces as `Interrupted` rather than an error, so the
