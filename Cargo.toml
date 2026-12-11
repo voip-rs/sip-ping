@@ -6,7 +6,7 @@ rust-version = "1.82"
 authors = ["Jerome Poulin <jeromepoulin@gmail.com>"]
 description = "SIP ping utility"
 license = "GPL-3.0-only"
-repository = "https://github.com/ticpu/sip-ping"
+repository = "https://github.com/voip-rs/sip-ping"
 readme = "README.md"
 categories = ["command-line-utilities"]
 
